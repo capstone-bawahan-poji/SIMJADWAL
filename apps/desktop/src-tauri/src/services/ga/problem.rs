@@ -35,6 +35,9 @@ pub struct Gene {
     pub cohort: Option<usize>,
     pub target_slot_type: u8,
     pub class_capacity: u32,
+    /// Program datasets: index of the smallest cell tier that seats the class (`cell_tiers.len()`
+    /// when no cell does). 0 otherwise.
+    pub tier: usize,
     pub fixed_room_id: Option<i64>,
     pub w_want: f64,
     pub w_avoid: f64,
@@ -98,6 +101,11 @@ pub struct Problem {
     /// study_program datasets: cells per slot, the most meetings a slot can hold. Empty otherwise,
     /// and then HC4 (parallel class limit) applies instead.
     pub slot_cells: Vec<u32>,
+    /// study_program datasets: the distinct capacities of the program's cell rooms, smallest first.
+    pub cell_tiers: Vec<u32>,
+    /// Cells of a slot that seat tier k or more, at `slot * tier_count() + k`. The last k (no
+    /// tier) is always 0: it catches classes no cell seats.
+    pub slot_cells_at_least: Vec<u32>,
 }
 
 impl Problem {
@@ -108,6 +116,11 @@ impl Problem {
     /// The dataset limits meetings to the program's cells.
     pub fn uses_cells(&self) -> bool {
         !self.slot_cells.is_empty()
+    }
+
+    /// Cell tiers plus the "seated nowhere" tier.
+    pub fn tier_count(&self) -> usize {
+        self.cell_tiers.len() + 1
     }
 
     /// Slot of a gene in a chromosome.
@@ -261,6 +274,44 @@ impl Problem {
             }
         }
         let uses_cells = !slot_cells.is_empty();
+        // Room sizes of the cells: a meeting needs a cell whose room seats its class, so counting
+        // cells per slot alone let the GA put a big class where the program only holds small rooms.
+        let room_capacity: HashMap<i64, u32> =
+            dataset.rooms.iter().map(|r| (r.id, r.capacity)).collect();
+        let mut cell_tiers: Vec<u32> = dataset
+            .cells
+            .iter()
+            .filter_map(|c| room_capacity.get(&c.room_id).copied())
+            .collect();
+        cell_tiers.sort_unstable();
+        cell_tiers.dedup();
+        let tier_count = cell_tiers.len() + 1;
+        let mut slot_cells_at_least = vec![
+            0u32;
+            if uses_cells {
+                slots.len() * tier_count
+            } else {
+                0
+            }
+        ];
+        for cell in &dataset.cells {
+            if let (Some(&s), Some(&capacity)) = (
+                slot_index.get(&cell.time_slot_id),
+                room_capacity.get(&cell.room_id),
+            ) {
+                for (k, &tier) in cell_tiers.iter().enumerate() {
+                    if capacity >= tier {
+                        slot_cells_at_least[s as usize * tier_count + k] += 1;
+                    }
+                }
+            }
+        }
+        let tier_of = |seats: u32| -> usize {
+            cell_tiers
+                .iter()
+                .position(|&t| t >= seats)
+                .unwrap_or(cell_tiers.len())
+        };
         let retake_slots: HashMap<i64, HashSet<u16>> = blocks
             .retake
             .iter()
@@ -399,18 +450,38 @@ impl Problem {
                     if let Some(s) = blocked_lecturer.get(&class.lecturer_id) {
                         taken.extend(s);
                     }
-                    // A program meeting may only go to a slot where the program holds a cell.
-                    let allowed: Vec<u16> = if taken.is_empty() && !uses_cells {
+                    // A program meeting may only go to a slot where the program holds a cell that
+                    // seats the class. A class no cell seats keeps every slot with a cell: it ends
+                    // up without a room wherever it goes, and the fitness counts that.
+                    let seats = tier_of(course.class_capacity);
+                    let fit = if seats < cell_tiers.len() { seats } else { 0 };
+                    let mut allowed: Vec<u16> = if taken.is_empty() && !uses_cells {
                         Vec::new()
                     } else {
                         all_slots
                             .iter()
                             .copied()
                             .filter(|s| {
-                                !taken.contains(s) && (!uses_cells || slot_cells[*s as usize] > 0)
+                                !taken.contains(s)
+                                    && (!uses_cells
+                                        || slot_cells_at_least[*s as usize * tier_count + fit] > 0)
                             })
                             .collect()
                     };
+                    // Program datasets: only sessions of the course's length (a 3 SKS class runs
+                    // 150 minutes, a type 2 session 100), so SC_SKS holds by construction. The
+                    // faculty hands out cells per type; without any of the right type the class
+                    // keeps the other slots and pays SC_SKS there.
+                    if uses_cells {
+                        let typed: Vec<u16> = allowed
+                            .iter()
+                            .copied()
+                            .filter(|s| slots[*s as usize].slot_type == target_slot_type)
+                            .collect();
+                        if !typed.is_empty() {
+                            allowed = typed;
+                        }
+                    }
                     if (uses_cells || !taken.is_empty()) && allowed.is_empty() {
                         return Err(AppError::Invalid(format!(
                             "Mata kuliah {} kelas {} tidak punya slot tersisa: semua slot ruangan program studi bentrok dengan TPB atau jadwal dosen di program studi lain.",
@@ -437,6 +508,11 @@ impl Problem {
                     cohort,
                     target_slot_type,
                     class_capacity: course.class_capacity,
+                    tier: if uses_cells {
+                        tier_of(course.class_capacity)
+                    } else {
+                        0
+                    },
                     fixed_room_id: fixed_room_of(meeting_number),
                     w_want: soft_weight(course.study_program_id, SC_INGIN),
                     w_avoid: soft_weight(course.study_program_id, SC_HINDARI),
@@ -551,6 +627,8 @@ impl Problem {
             retake,
             is_tpb,
             slot_cells,
+            cell_tiers,
+            slot_cells_at_least,
         })
     }
 }
@@ -749,6 +827,31 @@ mod tests {
     fn empty_dataset_is_rejected() {
         let ds = dataset(&[], |_| 1);
         assert!(Problem::build(&ds, &config()).is_err());
+    }
+
+    #[test]
+    fn program_genes_only_take_sessions_of_their_length() {
+        use super::super::model::Cell;
+        // Course 1 is 3 SKS, course 2 is 2 SKS. Slot id 1 is a type 3 session, id 2 a type 2 one.
+        let mut ds = dataset(&[(1, 10, 3, 3), (2, 10, 2, 3)], |id| id);
+        ds.cells = vec![
+            Cell {
+                time_slot_id: 1,
+                room_id: 1,
+            },
+            Cell {
+                time_slot_id: 2,
+                room_id: 1,
+            },
+        ];
+        let p = Problem::build(&ds, &config()).unwrap();
+        assert_eq!(p.units[0].allowed, vec![0]);
+        assert_eq!(p.units[1].allowed, vec![1]);
+
+        // No cell of its own type: the class keeps the other one and pays SC_SKS there.
+        ds.cells.remove(0);
+        let p = Problem::build(&ds, &config()).unwrap();
+        assert_eq!(p.units[0].allowed, vec![1]);
     }
 
     #[test]

@@ -2,9 +2,11 @@
 //!
 //! `fitness = C − Σ(HC violations × HC weight) + Σ(SC met × SC weight)`
 //!
-//! Program datasets replace HC4 with the cells: a slot holds at most as many meetings as the
-//! program has cells in it. Each meeting over that is penalised with the HC4 weight, but it is not
-//! an HC4 violation for the server; it shows as a meeting without a room.
+//! Program datasets replace HC4 with the cells: a slot holds only the meetings the program's cells
+//! there can seat. A cell seats a class when its room is big enough, so a slot with two 45-seat
+//! cells holds two classes of 40 but not one of 78. Each meeting that finds no cell is penalised
+//! with the HC4 weight, but it is not an HC4 violation for the server; it shows as a meeting
+//! without a room.
 
 use super::problem::Problem;
 
@@ -32,6 +34,8 @@ pub struct Scratch {
     lecturer_slot: Vec<u16>,
     cohort_slot: Vec<u16>,
     program_slot: Vec<u16>,
+    /// Program datasets: meetings per slot and cell tier, `slot * tier_count + tier`.
+    tier_slot: Vec<u16>,
 }
 
 impl Scratch {
@@ -41,6 +45,14 @@ impl Scratch {
             lecturer_slot: vec![0; problem.lecturers.len() * s],
             cohort_slot: vec![0; problem.cohort_count * s],
             program_slot: vec![0; problem.program_count * s],
+            tier_slot: vec![
+                0;
+                if problem.uses_cells() {
+                    problem.tier_count() * s
+                } else {
+                    0
+                }
+            ],
         }
     }
 }
@@ -50,6 +62,8 @@ pub fn evaluate(problem: &Problem, chromosome: &[u16], scratch: &mut Scratch) ->
     scratch.lecturer_slot.fill(0);
     scratch.cohort_slot.fill(0);
     scratch.program_slot.fill(0);
+    scratch.tier_slot.fill(0);
+    let tiers = problem.tier_count();
 
     let mut soft_points = 0.0;
     for gene in &problem.genes {
@@ -60,6 +74,9 @@ pub fn evaluate(problem: &Problem, chromosome: &[u16], scratch: &mut Scratch) ->
         }
         if let Some(program) = gene.program {
             scratch.program_slot[program * s + slot] += 1;
+        }
+        if problem.uses_cells() {
+            scratch.tier_slot[slot * tiers + gene.tier] += 1;
         }
 
         let prefs = &problem.lecturers[gene.lecturer];
@@ -99,12 +116,19 @@ pub fn evaluate(problem: &Problem, chromosome: &[u16], scratch: &mut Scratch) ->
     let hc2 = excess(&scratch.lecturer_slot);
     let hc3 = excess(&scratch.cohort_slot);
     let (hc4, cell_overflow) = if problem.uses_cells() {
+        // A class fits every cell from its tier up, so the meetings a slot cannot seat are the
+        // worst shortfall over the tiers: meetings needing tier k or more minus cells of tier k or
+        // more (Hall's condition; tier 0 is the plain count).
         let mut overflow = 0u32;
         for slot in 0..s {
-            let meetings: u32 = (0..problem.program_count)
-                .map(|p| u32::from(scratch.program_slot[p * s + slot]))
-                .sum();
-            overflow += meetings.saturating_sub(problem.slot_cells[slot]);
+            let mut needing = 0u32;
+            let mut worst = 0u32;
+            for k in (0..tiers).rev() {
+                needing += u32::from(scratch.tier_slot[slot * tiers + k]);
+                worst = worst
+                    .max(needing.saturating_sub(problem.slot_cells_at_least[slot * tiers + k]));
+            }
+            overflow += worst;
         }
         (0, overflow)
     } else {
@@ -525,5 +549,53 @@ mod tests {
             "three meetings, two cells, no parallel limit"
         );
         assert_eq!(score.fitness, 500.0 - 10.0 + 3.0 * 2.0);
+    }
+
+    #[test]
+    fn program_cells_must_seat_the_class_not_just_count() {
+        use super::super::model::Cell;
+        // Slot index 0 holds a 50-seat and an 80-seat cell; slot index 1 two 50-seat cells.
+        let mut ds = dataset(&[(1, 10, 3, 3), (2, 10, 3, 5)], |id| id);
+        ds.rooms[1].capacity = 80;
+        ds.rooms.push(super::super::model::Room {
+            id: 3,
+            code: "E103".into(),
+            capacity: 50,
+        });
+        ds.cells = vec![
+            Cell {
+                time_slot_id: 1,
+                room_id: 1,
+            },
+            Cell {
+                time_slot_id: 1,
+                room_id: 2,
+            },
+            Cell {
+                time_slot_id: 2,
+                room_id: 1,
+            },
+            Cell {
+                time_slot_id: 2,
+                room_id: 3,
+            },
+        ];
+        ds.courses[0].class_capacity = 78;
+        ds.courses[1].class_capacity = 78;
+        let p = Problem::build(&ds, &config()).unwrap();
+        let mut scratch = Scratch::new(&p);
+
+        // The 78-seat classes may only go where an 80-seat cell is.
+        assert_eq!(p.units[0].allowed, vec![0]);
+        // Two classes of 78, one 80-seat cell: two cells by count, one meeting left without a room.
+        assert_eq!(evaluate(&p, &[0, 0], &mut scratch).cell_overflow, 1);
+
+        ds.courses[1].class_capacity = 40;
+        let p = Problem::build(&ds, &config()).unwrap();
+        let mut scratch = Scratch::new(&p);
+        // A 78 and a 40 share the slot: the 78 takes the 80-seat cell, the 40 the 50-seat one.
+        assert_eq!(evaluate(&p, &[0, 0], &mut scratch).cell_overflow, 0);
+        // The 78 in the slot of two 50-seat cells finds none.
+        assert_eq!(evaluate(&p, &[1, 1], &mut scratch).cell_overflow, 1);
     }
 }

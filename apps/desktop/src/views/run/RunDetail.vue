@@ -32,13 +32,15 @@ watch(() => props.runId, async (id) => {
 const DAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 
 /**
- * Program datasets replace the parallel class limit (HC4) with the program's cells: a meeting over
- * the cells of its slot counts as an HC4 in the summary and ends up without a room. The GA lists no
- * violation row for it (the upload carries none), so rows are made here and the HC count and this
- * list agree.
+ * Program datasets replace the parallel class limit (HC4) with the program's cells: a meeting its
+ * slot's cells cannot seat (too few cells, or none big enough for the class) counts as an HC4 in the
+ * summary and ends up without a room. The GA lists no violation row for it (the upload carries
+ * none), so rows are made here and the HC count and this list agree.
  */
 const unplacedRows = computed<Violation[]>(() => {
   const details = record.value?.result.schedule_details ?? [];
+  const capacityOf = new Map((dataset.value?.rooms ?? []).map((r) => [r.id, r.capacity]));
+  const cells = dataset.value?.cells ?? [];
   return details
     .map((d, index) => ({ d, index }))
     .filter(({ d }) => d.room_id === null)
@@ -47,11 +49,16 @@ const unplacedRows = computed<Violation[]>(() => {
       const slot = dataset.value?.time_slots.find((t) => t.id === d.time_slot_id);
       const meeting = d.meeting_number > 1 ? ` pertemuan ${d.meeting_number}` : '';
       const when = slot ? ` pada ${DAYS[slot.day - 1] ?? '?'} sesi ${slot.session}` : '';
+      const seats = course?.class_capacity ?? 0;
+      const fits = cells.some((c) => c.time_slot_id === d.time_slot_id && (capacityOf.get(c.room_id) ?? 0) >= seats);
+      const reason = fits
+        ? 'tidak kebagian ruang: sel prodi yang memuatnya pada slot itu sudah terpakai kelas lain'
+        : `tidak kebagian ruang: tidak ada sel prodi pada slot itu yang memuat ${seats} orang`;
       return {
         detail_index: index,
         constraint_code: 'HC4',
         penalty: 0,
-        message: `${course?.code ?? d.course_id} ${course?.name ?? ''} kelas ${classLetter(d.class_number)}${meeting}${when} melebihi sel ruangan prodi pada slot itu`.replace(/\s+/g, ' '),
+        message: `${course?.code ?? d.course_id} ${course?.name ?? ''} kelas ${classLetter(d.class_number)}${meeting}${when} ${reason}`.replace(/\s+/g, ' '),
       };
     });
 });
