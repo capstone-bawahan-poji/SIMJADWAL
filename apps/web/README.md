@@ -21,7 +21,7 @@ Dokumen ini menjelaskan cara menjalankan aplikasi di laptop sendiri, dari nol sa
 
 | Bagian | Teknologi |
 |---|---|
-| Backend | PHP 8.5, Laravel 13 |
+| Backend | PHP 8.4 (dev, Sail) / 8.5 (production), Laravel 13 |
 | Frontend | Vue 3 + TypeScript, Inertia.js, Tailwind CSS, Vite |
 | Database | PostgreSQL 17 |
 | Cache | Valkey (pengganti Redis, kompatibel) |
@@ -36,7 +36,7 @@ Baca bagian ini kalau belum pernah pakai Docker atau Sail. Kalau sudah paham, lo
 
 ### Kenapa pakai Docker?
 
-Aplikasi ini butuh PHP 8.5, PostgreSQL 17, Valkey, Node.js, dan beberapa ekstensi PHP. Menginstal semuanya satu per satu di laptop itu repot, dan versinya sering beda antar anggota tim.
+Aplikasi ini butuh PHP 8.4 atau lebih baru, PostgreSQL 17, Valkey, Node.js, dan beberapa ekstensi PHP. Menginstal semuanya satu per satu di laptop itu repot, dan versinya sering beda antar anggota tim.
 
 Docker menjalankan semua itu di dalam **container**. Container itu seperti komputer Linux kecil yang terisolasi dan berjalan di laptop kamu. Semua anggota tim memakai container yang sama, jadi versi PHP, Postgres, dan lainnya pasti sama.
 
@@ -48,7 +48,7 @@ Semuanya didefinisikan di [`compose.yaml`](compose.yaml). Ada 4 container:
 
 | Container | Isinya | Port di laptop |
 |---|---|---|
-| `laravel.test` | PHP 8.5, Composer, Node.js, npm. Tempat aplikasi Laravel berjalan. | `80` (web), `5173` (Vite) |
+| `laravel.test` | PHP 8.4, Composer, Node.js, npm. Tempat aplikasi Laravel berjalan. | `80` (web), `5173` (Vite) |
 | `pgsql` | Database PostgreSQL 17 | `5432` |
 | `valkey` | Cache (Valkey) | `6379` |
 | `mailpit` | Penangkap email palsu untuk dev | `1025` (SMTP), `8025` (dashboard) |
