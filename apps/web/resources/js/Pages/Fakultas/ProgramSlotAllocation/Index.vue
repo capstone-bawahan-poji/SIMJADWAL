@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Modal from '@/Components/Modal.vue';
 import CellGrid from '@/Components/scheduling/CellGrid.vue';
+import SlotBalancePanel from '@/Components/scheduling/SlotBalancePanel.vue';
 import Alert from '@/Components/ui/Alert.vue';
 import Button from '@/Components/ui/Button.vue';
 import ConfirmDialog from '@/Components/ui/ConfirmDialog.vue';
@@ -18,8 +19,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 type GridCell = RoomSlotGrid['cells'][number];
 const EMPTY_TONE = 'border border-dashed border-gray-300 bg-white text-gray-400 hover:border-primary hover:text-primary';
 
-/** demoTools: set by the server outside production only. */
-defineProps<{ demoTools?: boolean }>();
 
 const { periods, period, error: periodError } = usePeriodPicker();
 const grid = ref<RoomSlotGrid | null>(null);
@@ -242,25 +241,142 @@ async function save(): Promise<void> {
     }
 }
 
-const fillOpen = ref(false);
-const filling = ref(false);
-const fillError = ref<string | null>(null);
+/** One program in the automatic allocation report (AutoSlotAllocationService). */
+type FillRow = {
+    id: number;
+    code: string;
+    name: string;
+    added: number;
+    required_meetings: number;
+    allocated_cells: number;
+    sufficient: boolean;
+    skipped: string | null;
+    reasons: string[];
+    warnings: string[];
+};
+type FillResult = { programs: FillRow[]; cells: CellChange[]; dry_run: boolean; grid: RoomSlotGrid };
 
-/** Demo only: gives every program the cells it is short of. */
-async function demoFill(): Promise<void> {
-    filling.value = true;
+const fillOpen = ref(false);
+const fillScope = ref<'all' | 'selected'>('all');
+const filling = ref<'simulate' | 'apply' | 'clear' | null>(null);
+const fillError = ref<string | null>(null);
+const fillResult = ref<FillResult | null>(null);
+const clearOpen = ref(false);
+
+const fillTarget = computed(() => (fillScope.value === 'selected' ? selectedProgram.value : null));
+const fillSummary = computed(() => {
+    const rows = (fillResult.value?.programs ?? []).filter((row) => !row.skipped);
+    return {
+        cells: fillResult.value?.cells.length ?? 0,
+        total: rows.length,
+        sufficient: rows.filter((row) => row.sufficient).length,
+        short: rows.filter((row) => !row.sufficient).length,
+    };
+});
+const fillTargetLabel = computed(() => (fillTarget.value ? `${fillTarget.value.name} (${fillTarget.value.code})` : 'semua program studi'));
+
+function openFill(): void {
+    fillOpen.value = true;
+    fillError.value = null;
+    fillResult.value = null;
+}
+
+function fillBody(): Record<string, unknown> {
+    return { study_program_id: fillTarget.value?.id ?? null };
+}
+
+/** Gives the programs the cells they are short of; a simulation (dry run) changes nothing. */
+async function autoAllocate(dryRun: boolean): Promise<void> {
+    filling.value = dryRun ? 'simulate' : 'apply';
     fillError.value = null;
     try {
-        const response = await api.post<{ data: { programs: { code: string; added: number; sufficient: boolean }[]; grid: RoomSlotGrid } }>('room-slot-allocations/auto-fill', {}, { params: { period: period.value } });
+        const response = await api.post<{ data: FillResult }>('room-slot-allocations/auto-allocate', { ...fillBody(), dry_run: dryRun }, { params: { period: period.value } });
+        fillResult.value = response.data.data;
         grid.value = response.data.data.grid;
-        const rows = response.data.data.programs;
-        const short = rows.filter((row) => !row.sufficient).map((row) => row.code);
-        flash.value = `${rows.reduce((sum, row) => sum + row.added, 0)} sel diberikan ke ${rows.filter((row) => row.added).length} program studi.${short.length ? ` Masih kurang: ${short.join(', ')}.` : ''}`;
-        fillOpen.value = false;
+        if (!dryRun) {
+            const rows = response.data.data.programs;
+            const short = rows.filter((row) => !row.sufficient && !row.skipped).map((row) => row.code);
+            flash.value = `${response.data.data.cells.length} sel diberikan ke ${rows.filter((row) => row.added).length} program studi.${short.length ? ` Masih kurang: ${short.join(', ')}.` : ''}`;
+        }
     } catch (error) {
         fillError.value = toApiError(error).message;
     } finally {
-        filling.value = false;
+        filling.value = null;
+    }
+}
+
+/** Puts the simulated cells on the grid as unsaved changes, to check them before Simpan. */
+function showSimulationOnGrid(): void {
+    const next = new Map<string, number | null>();
+    for (const cell of fillResult.value?.cells ?? []) next.set(key(cell.time_slot_id, cell.room_id), cell.study_program_id);
+    pending.value = next;
+    cellErrors.value = new Map();
+    const first = fillResult.value?.cells[0];
+    const firstDay = first && grid.value?.time_slots.find((slot) => slot.id === first.time_slot_id)?.day;
+    if (firstDay) day.value = firstDay;
+    fillOpen.value = false;
+    flash.value = `${next.size} sel hasil simulasi ditandai "belum disimpan". Periksa per hari, lalu Simpan atau Batalkan.`;
+}
+
+/** One program in the unused-cells report (RoomSlotAllocationService::releaseUnused). */
+type ReleaseRow = { id: number; code: string; name: string; cells: number; used: number; released: number; skipped: string | null };
+
+const releaseOpen = ref(false);
+const releaseScope = ref<'all' | 'selected'>('all');
+const releasing = ref<'simulate' | 'apply' | null>(null);
+const releaseError = ref<string | null>(null);
+const releaseResult = ref<{ released: number; programs: ReleaseRow[] } | null>(null);
+const releaseTarget = computed(() => (releaseScope.value === 'selected' ? selectedProgram.value : null));
+
+function openRelease(): void {
+    releaseOpen.value = true;
+    releaseScope.value = 'all';
+    void releaseUnused(true);
+}
+
+/** Takes back the cells the programs hold but their active runs do not use; a simulation changes nothing. */
+async function releaseUnused(dryRun: boolean): Promise<void> {
+    releasing.value = dryRun ? 'simulate' : 'apply';
+    releaseError.value = null;
+    try {
+        const response = await api.post<{ data: { released: number; programs: ReleaseRow[]; grid: RoomSlotGrid } }>(
+            'room-slot-allocations/release-unused',
+            { study_program_id: releaseTarget.value?.id ?? null, dry_run: dryRun },
+            { params: { period: period.value } },
+        );
+        grid.value = response.data.data.grid;
+        releaseResult.value = response.data.data;
+        if (!dryRun) {
+            flash.value = `${response.data.data.released} sel tak terpakai dikembalikan ke cadangan fakultas.`;
+            releaseOpen.value = false;
+        }
+    } catch (error) {
+        releaseError.value = toApiError(error).message;
+    } finally {
+        releasing.value = null;
+    }
+}
+
+watch(releaseScope, () => {
+    if (releaseOpen.value) void releaseUnused(true);
+});
+
+/** Takes back the cells of programs still drafting, to start the allocation over. */
+async function clearCells(): Promise<void> {
+    filling.value = 'clear';
+    fillError.value = null;
+    try {
+        const response = await api.post<{ data: { released: number; kept: number; grid: RoomSlotGrid } }>('room-slot-allocations/clear', { study_program_id: fillTarget.value?.id ?? null }, { params: { period: period.value } });
+        grid.value = response.data.data.grid;
+        const { released, kept } = response.data.data;
+        flash.value = `${released} sel dicabut dari ${fillTargetLabel.value}.${kept ? ` ${kept} sel tetap karena jadwalnya sudah dikirim ke fakultas.` : ''}`;
+        clearOpen.value = false;
+        fillOpen.value = false;
+    } catch (error) {
+        fillError.value = toApiError(error).message;
+        clearOpen.value = false;
+    } finally {
+        filling.value = null;
     }
 }
 
@@ -418,6 +534,8 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnUnsaved));
                         </div>
                     </section>
 
+                    <SlotBalancePanel v-if="grid" :grid="grid" :holder-of="holderOf" />
+
                     <section class="flex flex-wrap items-end gap-4 rounded-lg border border-gray-200 bg-white p-4">
                         <label class="block min-w-40 text-sm font-medium text-gray-700">
                             Gedung
@@ -440,7 +558,8 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnUnsaved));
                         </div>
                         <div class="ml-auto flex items-center gap-2">
                             <span v-if="pendingCount" class="text-sm text-gray-600">{{ pendingCount }} perubahan belum disimpan</span>
-                            <Button v-if="demoTools" variant="secondary" :disabled="locked || pendingCount > 0 || !!activeRequest" title="Khusus demo: beri tiap prodi slot yang kurang" @click="fillOpen = true; fillError = null">Isi otomatis (demo)</Button>
+                            <Button variant="secondary" :disabled="locked || pendingCount > 0 || !!activeRequest" title="Bagikan sel yang kurang ke tiap program studi secara otomatis" @click="openFill">Bagi otomatis</Button>
+                            <!-- <Button variant="secondary" :disabled="locked || pendingCount > 0 || !!activeRequest" title="Kembalikan sel yang tidak dipakai jadwal prodi ke cadangan fakultas" @click="openRelease">Tarik sel tak terpakai</Button> -->
                             <Button variant="secondary" :disabled="!pendingCount || saving" @click="discard">Batalkan</Button>
                             <Button :disabled="!pendingCount || locked" :loading="saving" @click="save">Simpan</Button>
                         </div>
@@ -527,17 +646,241 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnUnsaved));
             </div>
         </div>
 
+        <Modal :show="fillOpen" max-width="3xl" @close="fillOpen = false">
+            <div class="p-6">
+                <header class="flex items-start justify-between gap-4">
+                    <div>
+                        <h2 class="text-lg font-bold text-gray-900">{{ !fillResult ? 'Bagi slot otomatis' : fillResult.dry_run ? 'Hasil simulasi' : 'Slot sudah dibagikan' }}</h2>
+                        <p class="mt-1 text-sm text-gray-600">
+                            <template v-if="!fillResult">Sel kosong dibagikan ke prodi yang masih kurang. Sel yang sudah dimiliki prodi tidak berubah.</template>
+                            <template v-else-if="fillResult.dry_run">Belum ada yang disimpan. Periksa hasilnya, lalu terapkan atau tinjau dulu di grid.</template>
+                            <template v-else>Pembagian sudah disimpan untuk {{ fillTargetLabel }}.</template>
+                        </p>
+                    </div>
+                    <button type="button" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600" aria-label="Tutup" @click="fillOpen = false">
+                        <X class="size-5" aria-hidden="true" />
+                    </button>
+                </header>
+
+                <div v-if="!fillResult" class="mt-6 space-y-5">
+                    <fieldset>
+                        <legend class="text-sm font-medium text-gray-900">Program studi</legend>
+                        <div class="mt-2 inline-flex rounded-lg bg-gray-100 p-1" role="radiogroup" aria-label="Program studi">
+                            <button
+                                type="button"
+                                role="radio"
+                                :aria-checked="fillScope === 'all'"
+                                class="rounded-md px-4 py-1.5 text-sm font-medium transition-colors"
+                                :class="fillScope === 'all' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'"
+                                @click="fillScope = 'all'"
+                            >Semua prodi</button>
+                            <button
+                                type="button"
+                                role="radio"
+                                :aria-checked="fillScope === 'selected'"
+                                :disabled="!selectedProgram"
+                                class="rounded-md px-4 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                                :class="fillScope === 'selected' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'"
+                                @click="fillScope = 'selected'"
+                            >Hanya {{ selectedProgram?.code ?? 'prodi terpilih' }}</button>
+                        </div>
+                    </fieldset>
+
+                    <p class="rounded-lg border border-gray-200 px-4 py-3 text-sm text-gray-600">
+                        Prodi hanya diberi sel sebanyak yang dibutuhkan. Sel yang tidak dibagikan tetap menjadi <strong class="font-semibold text-gray-900">cadangan fakultas</strong>
+                        dan diberikan saat prodi mengajukan permintaan slot.
+                    </p>
+
+                    <details class="group rounded-lg bg-gray-50 px-4 py-3 text-sm">
+                        <summary class="cursor-pointer font-medium text-gray-700 marker:text-gray-400">Cara sistem membagi sel</summary>
+                        <ul class="mt-2 list-disc space-y-1 pl-5 text-gray-600">
+                            <li>Ruang memuat kelasnya dan sesinya sesuai SKS (3 SKS di sesi 1 &amp; 3, 2 SKS di sesi 2 &amp; 4).</li>
+                            <li>Tidak di jam dosen atau semesternya ada kelas TPB.</li>
+                            <li>Satu semester dan satu dosen disebar ke sesi yang berbeda.</li>
+                            <li>Kelas besar didahulukan supaya ruang besar tidak dipakai kelas kecil, dan prodi dilayani bergiliran.</li>
+                        </ul>
+                    </details>
+                </div>
+
+                <section v-else class="mt-5 space-y-3" aria-live="polite">
+                    <dl class="grid grid-cols-3 divide-x divide-gray-100 rounded-lg border border-gray-200 text-center">
+                        <div class="px-3 py-3">
+                            <dt class="text-xs text-gray-500">Sel {{ fillResult.dry_run ? 'akan dibagikan' : 'dibagikan' }}</dt>
+                            <dd class="mt-0.5 text-xl font-semibold tabular-nums text-gray-900">{{ fillSummary.cells }}</dd>
+                        </div>
+                        <div class="px-3 py-3">
+                            <dt class="text-xs text-gray-500">Prodi cukup</dt>
+                            <dd class="mt-0.5 text-xl font-semibold tabular-nums text-green-700">{{ fillSummary.sufficient }} <span class="text-sm font-normal text-gray-500">dari {{ fillSummary.total }}</span></dd>
+                        </div>
+                        <div class="px-3 py-3">
+                            <dt class="text-xs text-gray-500">Prodi masih kurang</dt>
+                            <dd class="mt-0.5 text-xl font-semibold tabular-nums" :class="fillSummary.short ? 'text-amber-700' : 'text-gray-900'">{{ fillSummary.short }}</dd>
+                        </div>
+                    </dl>
+
+                    <div class="max-h-[45vh] overflow-auto rounded-lg border border-gray-200">
+                        <table class="w-full text-left text-sm">
+                            <thead class="sticky top-0 bg-gray-50 text-xs text-gray-500">
+                                <tr>
+                                    <th scope="col" class="px-3 py-2 font-medium">Prodi</th>
+                                    <th scope="col" class="px-3 py-2 text-right font-medium">Sel baru</th>
+                                    <th scope="col" class="px-3 py-2 text-right font-medium">Dimiliki / butuh</th>
+                                    <th scope="col" class="px-3 py-2 font-medium">Status</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-100">
+                                <template v-for="row in fillResult.programs" :key="row.id">
+                                    <tr>
+                                        <td class="px-3 py-2">
+                                            <span class="flex min-w-0 items-center gap-2">
+                                                <span class="size-2.5 shrink-0 rounded-sm" :class="toneOf(row.code).dot" aria-hidden="true" />
+                                                <span class="font-medium text-gray-900">{{ row.code }}</span>
+                                                <span class="truncate text-gray-500">{{ row.name }}</span>
+                                            </span>
+                                        </td>
+                                        <td class="px-3 py-2 text-right tabular-nums">{{ row.added }}</td>
+                                        <td class="px-3 py-2 text-right tabular-nums">{{ row.allocated_cells }} / {{ row.required_meetings }}</td>
+                                        <td class="px-3 py-2">
+                                            <span v-if="row.skipped" class="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600" :title="row.skipped">Dilewati</span>
+                                            <span v-else-if="row.sufficient" class="rounded-full bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700">Cukup</span>
+                                            <span v-else class="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">Kurang</span>
+                                        </td>
+                                    </tr>
+                                    <tr v-if="row.skipped || row.reasons.length || row.warnings.length">
+                                        <td colspan="4" class="bg-gray-50/60 px-3 pb-2.5 pt-0">
+                                            <ul class="space-y-1 pl-5 text-xs">
+                                                <li v-if="row.skipped" class="list-disc text-gray-600">{{ row.skipped }}</li>
+                                                <li v-for="(reason, i) in row.reasons" :key="`r${i}`" class="list-disc text-amber-800">{{ reason }}</li>
+                                                <li v-for="(warning, i) in row.warnings" :key="`w${i}`" class="list-disc text-red-700">{{ warning }}</li>
+                                            </ul>
+                                        </td>
+                                    </tr>
+                                </template>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p v-if="fillResult.programs.some((row) => row.reasons.length || row.warnings.length)" class="text-xs text-gray-500">
+                        <span class="font-medium text-amber-800">Kuning</span>: kenapa sel masih kurang.
+                        <span class="font-medium text-red-700">Merah</span>: bentrok yang tidak bisa dicegah dengan membagi sel; perbaiki data mata kuliah atau dosennya.
+                    </p>
+                </section>
+
+                <Alert v-if="fillError" class="mt-4" title="Tidak dapat diproses">{{ fillError }}</Alert>
+
+                <footer class="mt-6 flex flex-wrap items-center gap-3 border-t border-gray-100 pt-4">
+                    <template v-if="!fillResult">
+                        <button type="button" class="text-sm font-medium text-red-700 hover:text-red-800 hover:underline disabled:opacity-50" :disabled="!!filling" @click="clearOpen = true">
+                            {{ fillTarget ? `Kosongkan sel ${fillTarget.code}` : 'Kosongkan semua sel' }}
+                        </button>
+                        <div class="ml-auto flex gap-2">
+                            <Button variant="secondary" @click="fillOpen = false">Batal</Button>
+                            <Button :loading="filling === 'simulate'" :disabled="!!filling" @click="autoAllocate(true)">Simulasikan</Button>
+                        </div>
+                    </template>
+                    <template v-else-if="fillResult.dry_run">
+                        <Button variant="ghost" :disabled="!!filling" @click="fillResult = null">Ubah pengaturan</Button>
+                        <div class="ml-auto flex gap-2">
+                            <Button variant="secondary" :disabled="!fillResult.cells.length || !!filling" title="Tandai sel hasil simulasi di grid sebagai perubahan yang belum disimpan" @click="showSimulationOnGrid">Tinjau di grid</Button>
+                            <Button :loading="filling === 'apply'" :disabled="!fillResult.cells.length || !!filling" @click="autoAllocate(false)">Terapkan {{ fillResult.cells.length }} sel</Button>
+                        </div>
+                    </template>
+                    <div v-else class="ml-auto">
+                        <Button @click="fillOpen = false">Selesai</Button>
+                    </div>
+                </footer>
+            </div>
+        </Modal>
+
+        <Modal :show="releaseOpen" max-width="2xl" @close="releaseOpen = false">
+            <div class="p-6">
+                <header class="flex items-start justify-between gap-4">
+                    <div>
+                        <h2 class="text-lg font-bold text-gray-900">g terpakai</h2>
+                        <p class="mt-1 text-sm text-gray-600">
+                            Sel milik prodi yang tidak dipakai jadwalnya (run aktif) dikembalikan ke cadangan fakultas, supaya bisa diberikan ke prodi lain yang kurang. Jadwal prodi tidak berubah.
+                        </p>
+                    </div>
+                    <button type="button" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600" aria-label="Tutup" @click="releaseOpen = false">
+                        <X class="size-5" aria-hidden="true" />
+                    </button>
+                </header>
+
+                <div class="mt-5 inline-flex rounded-lg bg-gray-100 p-1" role="radiogroup" aria-label="Program studi">
+                    <button
+                        type="button"
+                        role="radio"
+                        :aria-checked="releaseScope === 'all'"
+                        class="rounded-md px-4 py-1.5 text-sm font-medium transition-colors"
+                        :class="releaseScope === 'all' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'"
+                        @click="releaseScope = 'all'"
+                    >Semua prodi</button>
+                    <button
+                        type="button"
+                        role="radio"
+                        :aria-checked="releaseScope === 'selected'"
+                        :disabled="!selectedProgram"
+                        class="rounded-md px-4 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                        :class="releaseScope === 'selected' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'"
+                        @click="releaseScope = 'selected'"
+                    >Hanya {{ selectedProgram?.code ?? 'prodi terpilih' }}</button>
+                </div>
+
+                <p v-if="releasing === 'simulate' && !releaseResult" class="py-8 text-center text-sm text-gray-500">Menghitung sel yang tidak terpakai…</p>
+                <section v-else-if="releaseResult" class="mt-4 space-y-3" aria-live="polite">
+                    <p class="rounded-lg px-4 py-3 text-sm" :class="releaseResult.released ? 'bg-sky-50 text-sky-900' : 'bg-gray-50 text-gray-600'">
+                        <template v-if="releaseResult.released"><strong class="font-semibold">{{ releaseResult.released }} sel</strong> tidak dipakai jadwal dan bisa dikembalikan ke cadangan fakultas.</template>
+                        <template v-else>Tidak ada sel yang bisa dikembalikan: semua sel dipakai jadwal, atau prodi belum punya run aktif.</template>
+                    </p>
+                    <div class="max-h-[45vh] overflow-auto rounded-lg border border-gray-200">
+                        <table class="w-full text-left text-sm">
+                            <thead class="sticky top-0 bg-gray-50 text-xs text-gray-500">
+                                <tr>
+                                    <th scope="col" class="px-3 py-2 font-medium">Prodi</th>
+                                    <th scope="col" class="px-3 py-2 text-right font-medium">Sel dimiliki</th>
+                                    <th scope="col" class="px-3 py-2 text-right font-medium">Dipakai jadwal</th>
+                                    <th scope="col" class="px-3 py-2 text-right font-medium">Dikembalikan</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-100">
+                                <tr v-for="row in releaseResult.programs" :key="row.id">
+                                    <td class="px-3 py-2">
+                                        <span class="flex min-w-0 items-center gap-2">
+                                            <span class="size-2.5 shrink-0 rounded-sm" :class="toneOf(row.code).dot" aria-hidden="true" />
+                                            <span class="font-medium text-gray-900">{{ row.code }}</span>
+                                            <span class="truncate text-gray-500">{{ row.name }}</span>
+                                        </span>
+                                        <span v-if="row.skipped" class="mt-0.5 block text-xs text-gray-500">{{ row.skipped }}</span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right tabular-nums">{{ row.cells }}</td>
+                                    <td class="px-3 py-2 text-right tabular-nums">{{ row.skipped ? '–' : row.used }}</td>
+                                    <td class="px-3 py-2 text-right font-semibold tabular-nums" :class="row.released ? 'text-sky-700' : 'text-gray-400'">{{ row.released }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="text-xs text-gray-500">Run prodi yang selnya ditarik akan ditandai "data berubah". Itu hanya peringatan: jadwalnya tetap sah dan tetap bisa dikirim atau dipublikasikan.</p>
+                </section>
+
+                <Alert v-if="releaseError" class="mt-4" title="Tidak dapat diproses">{{ releaseError }}</Alert>
+
+                <footer class="mt-6 flex justify-end gap-2 border-t border-gray-100 pt-4">
+                    <Button variant="secondary" @click="releaseOpen = false">Batal</Button>
+                    <Button :loading="releasing === 'apply'" :disabled="!releaseResult?.released || !!releasing" @click="releaseUnused(false)">
+                        {{ releaseResult?.released ? `Kembalikan ${releaseResult.released} sel` : 'Kembalikan sel' }}
+                    </Button>
+                </footer>
+            </div>
+        </Modal>
+
         <ConfirmDialog
-            :show="fillOpen"
-            title="Isi slot otomatis untuk demo?"
-            confirm-label="Isi otomatis"
-            :processing="filling"
-            :error="fillError"
-            @confirm="demoFill"
-            @close="fillOpen = false"
+            :show="clearOpen"
+            :title="fillTarget ? `Kosongkan sel ${fillTarget.code}?` : 'Kosongkan semua sel?'"
+            confirm-label="Kosongkan"
+            :processing="filling === 'clear'"
+            @confirm="clearCells"
+            @close="clearOpen = false"
         >
-            Setiap program studi diberi sel yang kurang untuk pertemuannya: ruang yang muat, sesi sesuai SKS, dan di jam saat dosennya bebas dari TPB.
-            Sel yang sudah dipegang prodi tidak diubah. Fitur ini hanya ada di lingkungan non-produksi.
+            Semua sel milik {{ fillTargetLabel }} dicabut sehingga pembagian bisa diulang dari awal. Prodi yang jadwalnya sudah dikirim ke fakultas tidak terpengaruh.
         </ConfirmDialog>
 
         <Modal :show="rejectOpen" max-width="md" @close="rejectOpen = false">

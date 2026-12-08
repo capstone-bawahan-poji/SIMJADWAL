@@ -536,8 +536,14 @@ export interface RoomSlotGrid {
         required_meetings: number;
         /** Meetings needed per slot type (2 or 3): 2 and 4 SKS use type 2, 3 SKS uses type 3. */
         required_by_type: Record<2 | 3, number>;
+        /** Meetings per room tier (capacity of the smallest room that seats the class) and slot type. */
+        required_by_tier: Record<number, Partial<Record<2 | 3, number>>>;
+        /** Meetings whose class no room of the faculty seats. */
+        unfit_meetings: number;
         sufficient: boolean;
     }[];
+    /** Room tiers: the distinct room capacities, smallest first. */
+    tiers: number[];
     rooms: GridRoom[];
     time_slots: TimeSlot[];
     cells: {

@@ -65,7 +65,7 @@ export const NAV_BY_ROLE: Partial<Record<Role, NavItem[]>> = {
         { label: 'Mata Kuliah', routeName: 'prodi.courses.index', icon: icons.book },
         { label: 'Dosen', routeName: 'prodi.lecturers.index', icon: icons.person },
         { label: 'Mapping Dosen', routeName: 'prodi.mappings.index', icon: icons.mapping },
-        { label: 'Constraint', routeName: 'prodi.constraints.index', icon: icons.sliders },
+        { label: 'Constraint Dan Preferensi', routeName: 'prodi.constraints.index', icon: icons.sliders },
         { label: 'Slot Ruangan', routeName: 'prodi.rooms.index', icon: icons.grid },
         { label: 'Proses GA', routeName: 'prodi.ga.index', icon: icons.bolt },
         { label: 'Jadwal', routeName: 'prodi.schedule-matrix.index', icon: icons.matrix },
@@ -73,7 +73,6 @@ export const NAV_BY_ROLE: Partial<Record<Role, NavItem[]>> = {
     ],
     admin_fakultas: [
         dashboard,
-        // POS 040/IT10.1/OT.07/2026 order: TPB data, cells per program, hand-in and publication.
         { label: 'Import Jadwal TPB', routeName: 'fakultas.tpb-import.index', icon: icons.upload },
         { label: 'Slot Prodi', routeName: 'fakultas.program-slot-allocation.index', icon: icons.grid },
         { label: 'Jadwal Prodi & Publikasi', routeName: 'fakultas.review.index', icon: icons.check },
