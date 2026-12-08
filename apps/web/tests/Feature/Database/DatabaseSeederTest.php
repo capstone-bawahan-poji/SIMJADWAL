@@ -32,6 +32,18 @@ class DatabaseSeederTest extends TestCase
 {
     use RefreshDatabase;
 
+    /**
+     * Course ids of a program by name. Plain ids instead of a nested whereRelation: on a database
+     * seeded inside the test transaction Postgres has no table statistics and can pick a plan for
+     * the nested EXISTS that runs for minutes.
+     *
+     * @return list<int>
+     */
+    private function courseIdsOf(string $program): array
+    {
+        return Course::whereIn('study_program_id', StudyProgram::where('name', $program)->pluck('id'))->pluck('id')->all();
+    }
+
     public function test_reference_data_matches_database_md(): void
     {
         $this->seed(DatabaseSeeder::class);
@@ -39,7 +51,7 @@ class DatabaseSeederTest extends TestCase
         $this->assertSame(3, Faculty::count());
         $this->assertSame(25, StudyProgram::count());
         $this->assertSame(20, TimeSlot::count());
-        $this->assertSame(54, Room::count());
+        $this->assertSame(68, Room::count());
         $this->assertSame(8, ConstraintType::count());
         $this->assertTrue(User::where('email', 'superadmin@example.test')->first()->hasRole('superadmin'));
     }
@@ -53,8 +65,9 @@ class DatabaseSeederTest extends TestCase
 
         $this->assertSame(['FPB', 'FRTI', 'FSTI'], Faculty::orderBy('code')->pluck('code')->all());
         $this->assertSame('Informatika', StudyProgram::where('code', 'IF')->value('name'));
-        $this->assertSame(54, Room::whereNull('faculty_id')->whereNotNull('code')->count());
-        $this->assertSame(['Gedung E', 1], [Room::where('code', 'E101')->value('building'), Room::where('code', 'E101')->value('floor')]);
+        $this->assertSame(56, Room::whereNull('faculty_id')->whereNotNull('code')->count());
+        $this->assertSame(40, Room::where('code', 'B102')->value('capacity'));
+        $this->assertSame(['Gedung E', 1], [Room::where('code', 'E102')->value('building'), Room::where('code', 'E102')->value('floor')]);
         $this->assertSame(6, Department::count());
         $this->assertSame(
             ['IF' => 'JTEIB', 'TL' => 'JTK', 'SL' => 'JTSP', 'TI' => 'JTI', 'TP' => 'JRI'],
@@ -75,7 +88,7 @@ class DatabaseSeederTest extends TestCase
         $this->seed(DatabaseSeeder::class);
 
         $this->assertSame('5.00', ConstraintType::where('code', ConstraintCode::SC_SKS)->value('weight'));
-        $this->assertSame(54, Room::count());
+        $this->assertSame(68, Room::count());
     }
 
     public function test_demo_master_data_covers_every_study_program(): void
@@ -87,13 +100,27 @@ class DatabaseSeederTest extends TestCase
 
         $informatics = StudyProgram::where('name', 'Informatika')->first();
         $this->assertSame(25, Course::where('study_program_id', $informatics->id)->count());
-        $this->assertSame(44, CourseLecturer::whereRelation('course', 'study_program_id', $informatics->id)->count());
+        $this->assertSame(44, CourseLecturer::whereIn('course_id', Course::where('study_program_id', $informatics->id)->pluck('id'))->count());
 
-        $teaching = ['Ilmu Aktuaria' => 9, 'Bisnis Digital' => 9, 'Fisika' => 11, 'Informatika' => 16,
-            'Matematika' => 8, 'Sistem Informasi' => 13, 'Statistika' => 9, 'Teknik Elektro' => 13];
+        // Informatika keeps its own class mapping (fixed_classes); its class size comes from the cohort.
+        $mathematicsCourse = Course::where('code', 'IF2514101')->first();
+        $this->assertSame([3, 28], [$mathematicsCourse->parallel_class_count, $mathematicsCourse->class_capacity]);
+        $this->assertSame(['Ramadhan Paninggalih S.Si., M.Si., M.Sc.'], CourseLecturer::where('course_id', $mathematicsCourse->id)->with('lecturer')->get()->pluck('lecturer.name')->unique()->values()->all());
+        $this->assertSame(1, Course::where('code', 'IF2515404')->value('parallel_class_count'));
+
+        // Other programs plan classes from cohort sizes (data/cohorts.json): semester 3 of Informatika (78 students)
+        // sits in two classes, Matematika (at most 30) keeps one small class, and no class needs more than an 85-seat room.
+        $this->assertSame([[2, 39]], Course::where('study_program_id', $informatics->id)->where('semester', 3)->where('sks', 3)->get()->map(fn (Course $c) => [$c->parallel_class_count, $c->class_capacity])->unique()->values()->all());
+        $mathematics = Course::whereRelation('studyProgram', 'code', 'MA');
+        $this->assertSame([1], (clone $mathematics)->distinct()->pluck('parallel_class_count')->all());
+        $this->assertLessThanOrEqual(30, (clone $mathematics)->max('class_capacity'));
+        $this->assertLessThanOrEqual(85, Course::where('is_tpb', false)->max('class_capacity'));
+
+        $teaching = ['Ilmu Aktuaria' => 9, 'Bisnis Digital' => 9, 'Fisika' => 11, 'Informatika' => 15,
+            'Matematika' => 8, 'Sistem Informasi' => 13, 'Statistika' => 9, 'Teknik Elektro' => 12];
 
         foreach ($teaching as $program => $count) {
-            $this->assertSame($count, CourseLecturer::whereRelation('course.studyProgram', 'name', $program)->distinct()->count('lecturer_id'), $program);
+            $this->assertSame($count, CourseLecturer::whereIn('course_id', $this->courseIdsOf($program))->distinct()->count('lecturer_id'), $program);
         }
 
         // FPB, FRTI and Informatika carry real lecturers and courses; the other FSTI programs are still anonymized.
@@ -112,7 +139,7 @@ class DatabaseSeederTest extends TestCase
 
         // Teknik Sistem Perkapalan and Teknik Transportasi Laut are taught by Teknik Perkapalan lecturers.
         foreach (['Teknik Sistem Perkapalan', 'Teknik Transportasi Laut'] as $program) {
-            $homes = CourseLecturer::whereRelation('course.studyProgram', 'name', $program)
+            $homes = CourseLecturer::whereIn('course_id', $this->courseIdsOf($program))
                 ->with('lecturer.studyProgram:id,name')->get()->pluck('lecturer.studyProgram.name')->unique()->values()->all();
 
             $this->assertContains('Teknik Perkapalan', $homes, $program);

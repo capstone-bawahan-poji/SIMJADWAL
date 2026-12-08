@@ -262,7 +262,7 @@ class TpbScheduleSheet
             ['Kelas', 'Huruf kelas (A, B, ...). Kosong = berurutan.'],
             ['Kapasitas', 'Jumlah mahasiswa per kelas. Header lama "Jumlah Peserta" juga dibaca di sini.'],
             ['Dosen Pengampu', 'Nama dosen seperti di daftar dosen, dengan atau tanpa gelar.'],
-            ['Ruangan', 'Kode ruang bersama, misalnya E101. Kosong bila belum dijadwalkan.'],
+            ['Ruangan', 'Kode ruang bersama, misalnya E102. Kosong bila belum dijadwalkan.'],
             ['Hari', 'Senin sampai Jumat, atau angka 1 sampai 5.'],
             ['Sesi', 'Nomor sesi: 1, atau Sesi 1.'],
             ['Pertemuan', '1 atau 2. Kosong = 1. Pertemuan 2 hanya untuk MK 4 SKS.'],

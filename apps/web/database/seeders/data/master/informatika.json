@@ -1,5 +1,6 @@
 {
     "prefix": "IF",
+    "fixed_classes": true,
     "lecturers": [
         {
             "nip": "199001012020000227",
@@ -68,7 +69,7 @@
         },
         {
             "nip": "199001012020000240",
-            "name": "Tegar Palyus Fiqar, S.T., M.Kom., Ph.D.",
+            "name": "Dr. Eng. Tegar Palyus Fiqar, S.T., M.Kom.",
             "email": "tegar@lecturer.itk.ac.id"
         },
         {
@@ -91,7 +92,7 @@
             "classes": [
                 {
                     "class_number": 1,
-                    "lecturer_nip": "199001012020000263"
+                    "lecturer_nip": "199001012020000236"
                 },
                 {
                     "class_number": 2,

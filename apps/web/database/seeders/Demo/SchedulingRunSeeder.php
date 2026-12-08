@@ -10,6 +10,7 @@ use App\Models\MasterData\Course;
 use App\Models\MasterData\CourseLecturer;
 use App\Models\MasterData\Faculty;
 use App\Models\MasterData\Room;
+use App\Models\MasterData\StudyProgram;
 use App\Models\MasterData\TimeSlot;
 use App\Models\MasterData\TpbGroup;
 use App\Models\Scheduling\GaParameterPreset;
@@ -70,11 +71,15 @@ class SchedulingRunSeeder extends Seeder
         $admin = User::query()->role(Role::FACULTY_ADMIN->value)->where('faculty_id', $faculty->id)->first()
             ?? User::query()->role(Role::SUPER_ADMIN->value)->firstOrFail();
 
+        // Course ids first: nested whereHas lets Postgres pick a plan that runs for minutes on a
+        // freshly seeded database (no table statistics yet, as in the test suite).
+        $courseIds = Course::query()->where('is_tpb', false)->where('is_active', true)
+            ->whereIn('semester', [1, 3, 5, 7])
+            ->whereIn('study_program_id', StudyProgram::query()->where('faculty_id', $faculty->id)->pluck('id'))
+            ->pluck('id');
         $classesByProgram = CourseLecturer::query()
             ->with('course')
-            ->whereHas('course', fn ($q) => $q->where('is_tpb', false)->where('is_active', true)
-                ->whereIn('semester', [1, 3, 5, 7])
-                ->whereHas('studyProgram', fn ($p) => $p->where('faculty_id', $faculty->id)))
+            ->whereIn('course_id', $courseIds)
             ->orderBy('course_id')
             ->orderBy('class_number')
             ->get()
