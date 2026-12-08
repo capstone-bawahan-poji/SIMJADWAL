@@ -5,12 +5,14 @@ namespace Tests\Feature\Scheduling;
 use App\Enums\Scheduling\SlotRequestStatus;
 use App\Enums\Scheduling\SubmissionStatus;
 use App\Models\MasterData\Course;
+use App\Models\MasterData\CourseLecturer;
 use App\Models\MasterData\Faculty;
 use App\Models\MasterData\Lecturer;
 use App\Models\MasterData\Room;
 use App\Models\MasterData\StudyProgram;
 use App\Models\MasterData\TimeSlot;
 use App\Models\Scheduling\RoomSlotAllocation;
+use App\Models\Scheduling\SchedulePublication;
 use App\Models\Scheduling\SlotRequest;
 use App\Models\User;
 use Database\Seeders\Reference\ConstraintTypeSeeder;
@@ -100,11 +102,11 @@ class RoomSlotAllocationApiTest extends TestCase
         $this->assertSame($this->systems->id, RoomSlotAllocation::query()->sole()->study_program_id);
     }
 
-    public function test_demo_fill_gives_each_program_the_cells_it_is_short_of(): void
+    public function test_auto_allocation_gives_each_program_the_cells_it_is_short_of(): void
     {
         Course::factory()->create(['study_program_id' => $this->informatics->id, 'semester' => 3, 'sks' => 3, 'parallel_class_count' => 2, 'class_capacity' => 35]);
 
-        $this->postJson('/api/internal/room-slot-allocations/auto-fill?period='.urlencode(self::PERIOD))
+        $this->postJson('/api/internal/room-slot-allocations/auto-allocate?period='.urlencode(self::PERIOD))
             ->assertOk()
             ->assertJsonPath('data.programs.0.code', 'IF')
             ->assertJsonPath('data.programs.0.added', 2)
@@ -117,8 +119,203 @@ class RoomSlotAllocationApiTest extends TestCase
         $this->assertSame(0, RoomSlotAllocation::query()->where('room_id', $this->tpbRoom->id)->count());
 
         // Running it again changes nothing.
-        $this->postJson('/api/internal/room-slot-allocations/auto-fill?period='.urlencode(self::PERIOD))
+        $this->postJson('/api/internal/room-slot-allocations/auto-allocate?period='.urlencode(self::PERIOD))
             ->assertOk()->assertJsonPath('data.programs.0.added', 0);
+    }
+
+    private function autoAllocate(array $body = []): TestResponse
+    {
+        return $this->postJson('/api/internal/room-slot-allocations/auto-allocate?period='.urlencode(self::PERIOD), $body);
+    }
+
+    private function course(StudyProgram $program, array $attributes = []): Course
+    {
+        return Course::factory()->create(['study_program_id' => $program->id, 'semester' => 3, 'sks' => 2, 'class_capacity' => 30, ...$attributes]);
+    }
+
+    /** @return list<int> */
+    private function slotsOf(StudyProgram $program): array
+    {
+        return RoomSlotAllocation::query()->where('study_program_id', $program->id)->orderBy('time_slot_id')->pluck('time_slot_id')->all();
+    }
+
+    public function test_auto_allocation_spreads_a_semester_over_slots(): void
+    {
+        // Smallest room left in slot 1 only; the next smallest is in slots 1 and 2.
+        $this->giveCells($this->systems, self::PERIOD, [[$this->slots[2], $this->own]]);
+        $this->course($this->informatics);
+        $this->course($this->informatics);
+
+        $this->autoAllocate()->assertOk()->assertJsonPath('data.programs.0.sufficient', true);
+
+        $this->assertSame([$this->slots[1]->id, $this->slots[2]->id], $this->slotsOf($this->informatics));
+    }
+
+    public function test_auto_allocation_keeps_a_lecturer_of_two_programs_in_different_slots(): void
+    {
+        $other = StudyProgram::factory()->create(['faculty_id' => $this->faculty->id, 'code' => 'ZZ']);
+        $this->giveCells($other, self::PERIOD, [[$this->slots[2], $this->own]]);
+        $lecturer = Lecturer::factory()->create();
+        CourseLecturer::factory()->create(['course_id' => $this->course($this->informatics)->id, 'lecturer_id' => $lecturer->id]);
+        CourseLecturer::factory()->create(['course_id' => $this->course($this->systems, ['semester' => 5])->id, 'lecturer_id' => $lecturer->id]);
+
+        $this->autoAllocate()->assertOk();
+
+        $this->assertNotSame($this->slotsOf($this->informatics), $this->slotsOf($this->systems));
+    }
+
+    public function test_auto_allocation_takes_turns_and_says_why_a_program_is_still_short(): void
+    {
+        // Only the shared room seats 70; two of its cells are 2 SKS sessions (slots 1 and 2), the third is taken.
+        $other = StudyProgram::factory()->create(['faculty_id' => $this->faculty->id, 'code' => 'ZZ']);
+        $this->giveCells($other, self::PERIOD, [[$this->slots[0], $this->shared]]);
+        $big = $this->course($this->informatics, ['class_capacity' => 70, 'parallel_class_count' => 2, 'name' => 'Basis Data']);
+        $this->course($this->systems, ['class_capacity' => 70]);
+
+        $response = $this->autoAllocate()->assertOk()
+            ->assertJsonPath('data.programs.0.code', 'IF')
+            ->assertJsonPath('data.programs.0.added', 1)
+            ->assertJsonPath('data.programs.0.sufficient', false)
+            ->assertJsonPath('data.programs.1.code', 'SI')
+            ->assertJsonPath('data.programs.1.sufficient', true);
+
+        $this->assertStringContainsString($big->name, $response->json('data.programs.0.reasons.0'));
+        $this->assertSame([], $response->json('data.programs.1.reasons'));
+    }
+
+    public function test_auto_allocation_gives_only_sessions_of_the_course_type_and_groups_by_class(): void
+    {
+        // Two 3 SKS classes of one course and semester (A and B: different students), one 3 SKS
+        // session (slot 0) with two free rooms. Both classes may share it; a 2 SKS session never fits.
+        $course = $this->course($this->informatics, ['sks' => 3, 'parallel_class_count' => 2]);
+        $lecturers = Lecturer::factory()->count(2)->create();
+        foreach ([1, 2] as $class) {
+            CourseLecturer::factory()->create(['course_id' => $course->id, 'class_number' => $class, 'lecturer_id' => $lecturers[$class - 1]->id]);
+        }
+
+        $this->autoAllocate()->assertOk()->assertJsonPath('data.programs.0.sufficient', true);
+
+        $this->assertSame([$this->slots[0]->id, $this->slots[0]->id], $this->slotsOf($this->informatics));
+    }
+
+    public function test_auto_allocation_keeps_big_rooms_for_big_classes(): void
+    {
+        // Left: E101 (40) in slots 0 and 1, F101 (60) in slot 1, G201 (80) in slots 1 and 2.
+        $other = StudyProgram::factory()->create(['faculty_id' => $this->faculty->id, 'code' => 'ZZ']);
+        $this->giveCells($other, self::PERIOD, [[$this->slots[0], $this->shared], [$this->slots[2], $this->own], [$this->slots[2], $this->tpbRoom]]);
+        $this->course($this->informatics);
+        $this->course($this->informatics);
+        $this->course($this->systems, ['class_capacity' => 70, 'parallel_class_count' => 2]);
+
+        // A small class dodging its semester's clash must not take the 80 the big classes need.
+        $this->autoAllocate()->assertOk()
+            ->assertJsonPath('data.programs.0.sufficient', true)
+            ->assertJsonPath('data.programs.1.sufficient', true);
+
+        $this->assertSame(2, RoomSlotAllocation::query()->where('study_program_id', $this->systems->id)->where('room_id', $this->shared->id)->count());
+        $this->assertSame(0, RoomSlotAllocation::query()->where('study_program_id', $this->informatics->id)->where('room_id', $this->shared->id)->count());
+    }
+
+    public function test_grid_lists_meetings_per_room_size_and_slot_type(): void
+    {
+        $this->course($this->informatics, ['parallel_class_count' => 2]);
+        $this->course($this->informatics, ['sks' => 4, 'class_capacity' => 50]);
+        $this->course($this->informatics, ['sks' => 3, 'class_capacity' => 200]);
+        $this->course($this->systems, ['sks' => 3, 'class_capacity' => 70]);
+
+        $this->getJson('/api/v1/room-slot-allocations?period='.urlencode(self::PERIOD))
+            ->assertOk()
+            ->assertJsonPath('data.tiers', [40, 60, 80])
+            ->assertJsonPath('data.study_programs.0.required_by_tier', ['40' => ['2' => 2], '60' => ['2' => 2]])
+            ->assertJsonPath('data.study_programs.0.unfit_meetings', 1)
+            ->assertJsonPath('data.study_programs.1.required_by_tier', ['80' => ['3' => 1]])
+            ->assertJsonPath('data.study_programs.1.unfit_meetings', 0);
+    }
+
+    public function test_auto_allocation_simulates_first_and_keeps_the_rest_as_faculty_reserve(): void
+    {
+        $this->course($this->informatics, ['parallel_class_count' => 2]);
+
+        $this->autoAllocate(['dry_run' => true])->assertOk()
+            ->assertJsonPath('data.dry_run', true)
+            ->assertJsonPath('data.programs.0.added', 2)
+            ->assertJsonCount(2, 'data.cells')
+            ->assertJsonPath('data.grid.study_programs.0.cells_count', 0);
+        $this->assertSame(0, RoomSlotAllocation::query()->count());
+
+        // Only what the program is short of: the other free cells stay with the faculty.
+        $this->autoAllocate()->assertOk()->assertJsonPath('data.dry_run', false);
+        $this->assertCount(2, $this->slotsOf($this->informatics));
+        $this->assertSame(2, RoomSlotAllocation::query()->count());
+    }
+
+    public function test_auto_allocation_and_clear_one_program(): void
+    {
+        $this->course($this->informatics);
+        $this->course($this->systems);
+
+        $this->autoAllocate(['study_program_id' => $this->systems->id])->assertOk()
+            ->assertJsonCount(1, 'data.programs')
+            ->assertJsonPath('data.programs.0.code', 'SI');
+        $this->assertSame([], $this->slotsOf($this->informatics));
+        $this->assertCount(1, $this->slotsOf($this->systems));
+
+        $this->autoAllocate()->assertOk();
+        $this->postJson('/api/internal/room-slot-allocations/clear?period='.urlencode(self::PERIOD), ['study_program_id' => $this->systems->id])
+            ->assertOk()->assertJsonPath('data.released', 1);
+        $this->assertSame([], $this->slotsOf($this->systems));
+        $this->assertCount(1, $this->slotsOf($this->informatics));
+
+        $this->autoAllocate(['study_program_id' => StudyProgram::factory()->create()->id])->assertUnprocessable();
+    }
+
+    public function test_auto_allocation_warns_about_clashes_no_allocation_can_prevent(): void
+    {
+        // Four meetings of one semester and one lecturer in a week of three slots.
+        $lecturer = Lecturer::factory()->create();
+        foreach (range(1, 4) as $ignored) {
+            CourseLecturer::factory()->create(['course_id' => $this->course($this->informatics, ['semester' => 5])->id, 'lecturer_id' => $lecturer->id]);
+        }
+
+        $warnings = $this->autoAllocate()->assertOk()->json('data.programs.0.warnings');
+
+        $this->assertCount(2, $warnings);
+        $this->assertStringContainsString('HC3', $warnings[0]);
+        $this->assertStringContainsString($lecturer->name, $warnings[1]);
+    }
+
+    public function test_unused_cells_go_back_to_the_faculty(): void
+    {
+        $course = $this->course($this->informatics);
+        $this->giveCells($this->informatics, self::PERIOD, [[$this->slots[1], $this->own], [$this->slots[2], $this->own], [$this->slots[1], $this->shared]]);
+        $this->giveCells($this->systems, self::PERIOD, [[$this->slots[2], $this->shared]]);
+        $this->programRun($this->informatics, self::PERIOD, [[
+            'course_id' => $course->id, 'class_number' => 1, 'lecturer_id' => Lecturer::factory()->create()->id,
+            'time_slot_id' => $this->slots[1]->id, 'room_id' => $this->own->id,
+        ]]);
+        // Handed in: its schedule does not change, so its unused cells may still go back.
+        $this->setSubmission($this->informatics, self::PERIOD, SubmissionStatus::SUBMITTED);
+        $release = fn (array $body = []) => $this->postJson('/api/internal/room-slot-allocations/release-unused?period='.urlencode(self::PERIOD), $body);
+
+        $release(['dry_run' => true])->assertOk()
+            ->assertJsonPath('data.dry_run', true)
+            ->assertJsonPath('data.released', 2)
+            ->assertJsonPath('data.programs.0.code', 'IF')
+            ->assertJsonPath('data.programs.0.cells', 3)
+            ->assertJsonPath('data.programs.0.used', 1)
+            ->assertJsonPath('data.programs.0.released', 2)
+            ->assertJsonPath('data.programs.1.released', 0)
+            ->assertJsonPath('data.programs.1.skipped', fn ($reason) => is_string($reason));
+        $this->assertSame(4, RoomSlotAllocation::query()->count());
+
+        $release()->assertOk()->assertJsonPath('data.released', 2)->assertJsonPath('data.grid.study_programs.0.cells_count', 1);
+        $this->assertSame([$this->slots[1]->id], $this->slotsOf($this->informatics));
+        $this->assertSame(1, RoomSlotAllocation::query()->where('study_program_id', $this->systems->id)->count(), 'no active run: SI keeps its cell');
+        $this->assertDatabaseHas('activity_logs', ['event' => 'room_slot_allocation.released_unused']);
+
+        $release(['study_program_id' => StudyProgram::factory()->create()->id])->assertUnprocessable();
+        SchedulePublication::query()->create(['faculty_id' => $this->faculty->id, 'period' => self::PERIOD, 'published_by' => $this->facultyAdmin->id, 'published_at' => now(), 'checksum' => 'x']);
+        $release()->assertStatus(409);
     }
 
     public function test_grid_shows_tpb_other_faculties_and_allocations(): void

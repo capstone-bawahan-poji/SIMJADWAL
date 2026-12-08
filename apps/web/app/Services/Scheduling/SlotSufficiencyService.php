@@ -13,7 +13,8 @@ use App\Models\Scheduling\ScheduleDetail;
  * another program then, and the program's semester has no TPB class then. A 4 SKS course meets
  * twice. Meetings are matched to cells (maximum matching, so one meeting never blocks another it
  * could have moved around), preferring the smallest room and a slot of the course's SKS type
- * (SC_SKS: 3 SKS in type 3, 2 and 4 SKS in type 2).
+ * (SC_SKS: 3 SKS in type 3, 2 and 4 SKS in type 2). With strictType a meeting only counts a cell of its
+ * own type: a 3 SKS class (150 minutes) does not fit a type 2 session (100 minutes).
  *
  * Without the slot rule, cells in a slot where every lecturer of the program is busy counted as
  * room for the program although the GA can never use them, and the check said "enough" for a
@@ -32,7 +33,7 @@ readonly class SlotSufficiencyService
     /**
      * @return array{allocated_cells: int, required_meetings: int, required_by_type: array<int, int>, sufficient: bool, type_mismatches: int, unusable_cells: int, shortages: list<array{course_id: int, code: string, name: string, meetings: int, min_capacity: int, slot_type: int}>}
      */
-    public function check(StudyProgram $studyProgram, string $period): array
+    public function check(StudyProgram $studyProgram, string $period, bool $strictType = false): array
     {
         $cells = collect($this->allocations->cellsOf($studyProgram, $period))
             ->sortBy([['capacity', 'asc'], ['time_slot_id', 'asc'], ['room_id', 'asc']])
@@ -74,21 +75,33 @@ readonly class SlotSufficiencyService
 
         // Candidate cells of each meeting, the best fit first: right slot type, then the smallest room.
         $candidates = [];
+        $sameType = [];
         foreach ($needs as $i => $need) {
             $type = self::slotType($need['course']->sks);
             $fits = array_filter(
                 array_keys($cells),
-                fn (int $c) => $cells[$c]['capacity'] >= $need['course']->class_capacity && ! isset($need['blocked'][$cells[$c]['time_slot_id']]),
+                fn (int $c) => $cells[$c]['capacity'] >= $need['course']->class_capacity && ! isset($need['blocked'][$cells[$c]['time_slot_id']])
+                    && (! $strictType || $cells[$c]['slot_type'] === $type),
             );
             usort($fits, fn (int $a, int $b) => [$cells[$a]['slot_type'] === $type ? 0 : 1, $a] <=> [$cells[$b]['slot_type'] === $type ? 0 : 1, $b]);
             $candidates[$i] = $fits;
+            $sameType[$i] = array_values(array_filter($fits, fn (int $c) => $cells[$c]['slot_type'] === $type));
         }
 
+        // Cells of the meeting's own session type first, so a meeting takes a cell of the other type
+        // only when no matching keeps everyone in their own type. One pass over all candidates let
+        // the order of the meetings push a few into the wrong type although a clean matching existed.
         $owner = [];
         $matched = [];
         foreach (array_keys($needs) as $i) {
             $visited = [];
-            if ($this->augment($i, $candidates, $owner, $visited)) {
+            if ($this->augment($i, $sameType, $owner, $visited)) {
+                $matched[$i] = true;
+            }
+        }
+        foreach (array_keys($needs) as $i) {
+            $visited = [];
+            if (! isset($matched[$i]) && $this->augment($i, $candidates, $owner, $visited)) {
                 $matched[$i] = true;
             }
         }

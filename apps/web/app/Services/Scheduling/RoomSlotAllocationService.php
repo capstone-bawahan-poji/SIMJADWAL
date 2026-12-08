@@ -8,6 +8,8 @@ use App\Models\MasterData\Room;
 use App\Models\MasterData\StudyProgram;
 use App\Models\MasterData\TimeSlot;
 use App\Models\Scheduling\RoomSlotAllocation;
+use App\Models\Scheduling\ScheduleDetail;
+use App\Models\Scheduling\SchedulingRun;
 use App\Models\Scheduling\SlotRequest;
 use App\Models\User;
 use Illuminate\Database\DatabaseManager;
@@ -224,6 +226,70 @@ readonly class RoomSlotAllocationService
             ->log(__('Updated the room slots of :faculty for :period', ['faculty' => $faculty->code, 'period' => Period::label($period)]));
 
         return ['allocated' => $allocated, 'released' => $released];
+    }
+
+    /**
+     * Takes back the cells a program holds but its active run does not use, so the faculty can
+     * hand them to a program that is short (spare cells from the automatic allocation, or cells
+     * a program asked for and did not need). A program without an active run keeps its cells: it
+     * has not shown which ones it needs. The program's schedule does not change, so this works
+     * after the program handed it in too; its run then shows as stale (a warning only). Refused
+     * once the faculty published. dry_run reports and changes nothing.
+     *
+     * @return array{released: int, programs: list<array{id: int, code: string, name: string, cells: int, used: int, released: int, skipped: string|null}>}
+     */
+    public function releaseUnused(User $actor, Faculty $faculty, string $period, ?int $studyProgramId = null, bool $dryRun = false): array
+    {
+        $this->state->assertFacultyNotPublished($faculty->id, $period);
+        $programs = StudyProgram::query()->where('faculty_id', $faculty->id)
+            ->when($studyProgramId !== null, fn ($q) => $q->whereKey($studyProgramId))
+            ->orderBy('code')->get(['id', 'code', 'name']);
+        if ($studyProgramId !== null && $programs->isEmpty()) {
+            throw ApiException::validation(['study_program_id' => [__('The study program does not belong to this faculty.')]]);
+        }
+
+        return $this->db->transaction(function () use ($actor, $faculty, $period, $programs, $dryRun) {
+            $runs = SchedulingRun::query()->active()->where('period', $period)
+                ->whereIn('study_program_id', $programs->pluck('id'))->pluck('id', 'study_program_id');
+            $used = ScheduleDetail::query()->whereIn('scheduling_run_id', $runs->values())->whereNotNull('room_id')
+                ->get(['scheduling_run_id', 'time_slot_id', 'room_id'])
+                ->groupBy('scheduling_run_id')
+                ->map(fn ($details) => $details->mapWithKeys(fn (ScheduleDetail $d) => ["{$d->time_slot_id}:{$d->room_id}" => true])->all())
+                ->all();
+            $cells = RoomSlotAllocation::query()->where('period', $period)->where('faculty_id', $faculty->id)
+                ->whereIn('study_program_id', $programs->pluck('id'))
+                ->lockForUpdate()
+                ->get()->groupBy('study_program_id');
+
+            $rows = [];
+            $release = [];
+            foreach ($programs as $program) {
+                $held = $cells[$program->id] ?? collect();
+                $runId = $runs[$program->id] ?? null;
+                $unused = $runId === null ? collect() : $held->reject(fn (RoomSlotAllocation $a) => isset($used[$runId]["{$a->time_slot_id}:{$a->room_id}"]));
+                $rows[] = [
+                    'id' => $program->id,
+                    'code' => $program->code,
+                    'name' => $program->name,
+                    'cells' => $held->count(),
+                    'used' => $runId === null ? 0 : $held->count() - $unused->count(),
+                    'released' => $unused->count(),
+                    'skipped' => $runId === null ? __('No active run yet, so it is not known which cells it needs.') : null,
+                ];
+                $release = [...$release, ...$unused->all()];
+            }
+
+            if (! $dryRun && $release !== []) {
+                foreach ($release as $allocation) {
+                    $allocation->delete();
+                }
+                activity('scheduling')->causedBy($actor)->event('room_slot_allocation.released_unused')
+                    ->withProperties(['faculty_id' => $faculty->id, 'period' => $period, 'released' => count($release)])
+                    ->log(__('Took back :count unused room slots of :faculty for :period', ['count' => count($release), 'faculty' => $faculty->code, 'period' => Period::label($period)]));
+            }
+
+            return ['released' => count($release), 'programs' => $rows];
+        });
     }
 
     /**

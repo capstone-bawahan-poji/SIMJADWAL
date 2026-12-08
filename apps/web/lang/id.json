@@ -387,5 +387,17 @@
     "Rejected the room slot request of :program": "Menolak permintaan slot ruangan :program",
     "Cancelled the room slot request of :program": "Membatalkan permintaan slot ruangan :program",
     "The request was already answered.": "Permintaan ini sudah ditanggapi.",
-    "The file has no schedule rows.": "File tidak berisi baris jadwal."
+    "The file has no schedule rows.": "File tidak berisi baris jadwal.",
+    "Its schedule is already handed to the faculty.": "Jadwalnya sudah dikirim ke fakultas.",
+    ":course (:meetings meetings): no room seats :seats.": ":course (:meetings pertemuan): tidak ada ruang yang memuat :seats kursi.",
+    ":course (:meetings meetings): its lecturers teach TPB, or its semester has TPB, in every free slot.": ":course (:meetings pertemuan): di setiap sesi yang masih kosong, dosennya mengajar TPB atau semesternya ada kelas TPB.",
+    ":course (:meetings meetings): no free cell in :session seating :seats is left.": ":course (:meetings pertemuan): sel kosong di :session yang memuat :seats kursi sudah habis.",
+    "sessions 1 and 3": "sesi 1 dan 3",
+    "sessions 2 and 4": "sesi 2 dan 4",
+    ":course (:meetings meetings): the free cells left are taken by other meetings it could use.": ":course (:meetings pertemuan): sel kosong yang tersisa sudah terpakai pertemuan lain yang juga cocok.",
+    "and :count more courses.": "dan :count mata kuliah lainnya.",
+    "Semester :semester has :meetings meetings a week but only :slots slots free from TPB: its classes will clash (HC3).": "Semester :semester punya :meetings pertemuan per minggu, padahal hanya ada :slots sesi tanpa TPB: bentrok kelas (HC3) tidak terhindarkan.",
+    ":name teaches :meetings meetings a week, more than the :slots slots: a lecturer clash (HC2) cannot be avoided.": ":name mengajar :meetings pertemuan per minggu, lebih dari :slots sesi yang ada: bentrok dosen (HC2) tidak terhindarkan.",
+    "No active run yet, so it is not known which cells it needs.": "Belum ada run aktif, jadi belum diketahui sel mana yang dipakai.",
+    "Took back :count unused room slots of :faculty for :period": "Menarik :count slot ruangan tak terpakai milik :faculty untuk :period"
 }

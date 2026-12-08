@@ -130,7 +130,9 @@ Route::middleware(['web', 'auth'])->prefix('internal')->name('api.internal.')->g
     Route::delete('tpb-occupancy', [InternalTpbScheduleImportController::class, 'facultyDestroy'])->name('tpb-occupancy.destroy');
     Route::get('room-slot-allocations', [InternalRoomSlotAllocationController::class, 'index'])->name('room-slot-allocations.index');
     Route::put('room-slot-allocations', [InternalRoomSlotAllocationController::class, 'sync'])->name('room-slot-allocations.sync');
-    Route::post('room-slot-allocations/auto-fill', [InternalRoomSlotAllocationController::class, 'autoFill'])->name('room-slot-allocations.auto-fill');
+    Route::post('room-slot-allocations/auto-allocate', [InternalRoomSlotAllocationController::class, 'autoAllocate'])->name('room-slot-allocations.auto-allocate');
+    Route::post('room-slot-allocations/clear', [InternalRoomSlotAllocationController::class, 'clear'])->name('room-slot-allocations.clear');
+    Route::post('room-slot-allocations/release-unused', [InternalRoomSlotAllocationController::class, 'releaseUnused'])->name('room-slot-allocations.release-unused');
     Route::get('study-programs/{studyProgram}/room-slots', [InternalRoomSlotAllocationController::class, 'program'])->name('study-programs.room-slots');
     Route::get('slot-requests', [InternalSlotRequestController::class, 'index'])->name('slot-requests.index');
     Route::post('slot-requests', [InternalSlotRequestController::class, 'store'])->name('slot-requests.store');
